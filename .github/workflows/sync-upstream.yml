@@ -1,0 +1,97 @@
+name: Sync upstream
+
+# Keeps this fork level with pingdotgg/t3code. The daily run merges upstream
+# main into one branch and opens a pull request for it, so the update is
+# reviewed like any other change. The merge fast-forwards when main holds no
+# own commits, and a conflict fails the run instead of dropping work.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Sync main
+    # This file is inherited by forks of this fork; only the owner's repo syncs.
+    if: github.repository == 'TheNickCoolst/t3code'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      UPSTREAM: https://github.com/pingdotgg/t3code.git
+      BRANCH: sync/upstream
+      # The default token needs no setup, but GitHub does not start workflows for
+      # pull requests it creates. A fine-grained token in the SYNC_TOKEN secret
+      # gives the sync pull request real CI runs.
+      GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Fetch upstream
+        id: fetch
+        run: |
+          git remote add upstream "$UPSTREAM"
+          git fetch --no-tags upstream main
+          behind=$(git rev-list --count HEAD..upstream/main)
+          echo "behind=$behind" >> "$GITHUB_OUTPUT"
+          if [ "$behind" -eq 0 ]; then
+            echo "main already has every upstream commit." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Open or update the sync pull request
+        if: steps.fetch.outputs.behind != '0'
+        env:
+          BEHIND: ${{ steps.fetch.outputs.behind }}
+        run: |
+          set -euo pipefail
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git switch --create "$BRANCH"
+          git merge --no-edit upstream/main
+
+          # A pull request that is still open keeps its branch current. A branch
+          # left behind by a closed pull request is replaced, not merged into.
+          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null 2>&1; then
+            git push --force-with-lease origin "$BRANCH"
+          else
+            git push origin "$BRANCH"
+          fi
+
+          added=$(git rev-list --count origin/main..HEAD)
+          {
+            echo "Automatic sync with [pingdotgg/t3code](https://github.com/pingdotgg/t3code)."
+            echo
+            echo "This branch adds $added upstream commit(s), $BEHIND of them new since the last sync."
+            echo "The tree is upstream main plus this fork's own commits, if any."
+            echo
+            echo "Newest commits:"
+            echo
+            git log --oneline --max-count=20 upstream/main
+          } > "$RUNNER_TEMP/body.md"
+
+          number=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            echo "Updated pull request #$number with $added commit(s)." >> "$GITHUB_STEP_SUMMARY"
+          else
+            gh pr create \
+              --base main \
+              --head "$BRANCH" \
+              --title "chore: sync with upstream t3code" \
+              --body-file "$RUNNER_TEMP/body.md"
+          fi
