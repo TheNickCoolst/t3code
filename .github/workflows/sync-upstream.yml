@@ -54,8 +54,6 @@ jobs:
 
       - name: Open or update the sync pull request
         if: steps.fetch.outputs.behind != '0'
-        env:
-          BEHIND: ${{ steps.fetch.outputs.behind }}
         run: |
           set -euo pipefail
 
@@ -65,24 +63,34 @@ jobs:
           git switch --create "$BRANCH"
           git merge --no-edit upstream/main
 
-          # A pull request that is still open keeps its branch current. A branch
-          # left behind by a closed pull request is replaced, not merged into.
-          if git ls-remote --exit-code --heads origin "$BRANCH" > /dev/null 2>&1; then
-            git push --force-with-lease origin "$BRANCH"
-          else
-            git push origin "$BRANCH"
+          # A squash or rebase merge leaves main with the same tree but another
+          # history. Nothing is left to review then, and a pull request with no
+          # file changes cannot be merged.
+          if git diff --quiet origin/main HEAD; then
+            echo "upstream main is already in the tree of main; nothing to sync." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
           fi
 
-          added=$(git rev-list --count origin/main..HEAD)
+          # Replace the sync branch only when it holds no work of its own. A
+          # person can add commits to it; those stay untouched.
+          if git rev-parse --verify -q "origin/$BRANCH" > /dev/null &&
+             ! git merge-base --is-ancestor "origin/$BRANCH" HEAD &&
+             ! git merge-base --is-ancestor "origin/$BRANCH" origin/main; then
+            echo "::error::$BRANCH has commits that are not in main. Merge or delete it first."
+            exit 1
+          fi
+
+          git push --force-with-lease origin "$BRANCH"
+
+          added=$(git rev-list --no-merges --count origin/main..HEAD)
           {
             echo "Automatic sync with [pingdotgg/t3code](https://github.com/pingdotgg/t3code)."
             echo
-            echo "This branch adds $added upstream commit(s), $BEHIND of them new since the last sync."
-            echo "The tree is upstream main plus this fork's own commits, if any."
+            echo "This branch adds $added upstream commit(s). The tree is upstream main plus this fork's own commits, if any."
             echo
             echo "Newest commits:"
             echo
-            git log --oneline --max-count=20 upstream/main
+            git log --oneline --no-merges --max-count=20 upstream/main
           } > "$RUNNER_TEMP/body.md"
 
           number=$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')
